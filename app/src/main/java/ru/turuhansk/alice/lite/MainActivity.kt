@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var realErrorText: TextView
 
     // Нижний бар: ячейки переключателей и пузырь настроек лога
+    private lateinit var bottomBar: LinearLayout
     private lateinit var cellTheme: LinearLayout
     private lateinit var cellOrient: LinearLayout
     private lateinit var cellBackground: LinearLayout

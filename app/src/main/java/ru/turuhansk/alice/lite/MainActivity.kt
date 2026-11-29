@@ -1,8 +1,6 @@
 package ru.turuhansk.alice.lite
 
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.UiModeManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
@@ -10,7 +8,6 @@ import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -28,6 +25,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.View
+import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
@@ -44,6 +42,8 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,7 +51,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.random.Random
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     companion object {
         // Тёмная палитра интерфейса приложения
@@ -110,7 +110,6 @@ class MainActivity : Activity() {
     private lateinit var realErrorText: TextView
 
     // Нижний бар: ячейки переключателей и пузырь настроек лога
-    private lateinit var bottomBar: LinearLayout
     private lateinit var cellTheme: LinearLayout
     private lateinit var cellOrient: LinearLayout
     private lateinit var cellBackground: LinearLayout
@@ -129,7 +128,7 @@ class MainActivity : Activity() {
     private var logDirUri: Uri? = null
     private var logDirLabel = "Загрузки"
 
-    // Пересоздание активити ради смены темы: гасит лишний запуск фоновой службы
+    // Пересоздание активити ради темы: гасит лишний запуск фоновой службы
     private var recreatingForTheme = false
 
     // Для выбора файлов
@@ -165,26 +164,14 @@ class MainActivity : Activity() {
 
     private fun barHeightPx(): Int = dp(56).toInt()
 
-    // Резервный путь для Android ниже 12: ночной конфигурации принудительно
-    // задаётся ДО super.onCreate, как того требует applyOverrideConfiguration.
-    // На Android 12 и новее этот путь не используется — там работает
-    // системный режим приложения через UiModeManager (applyAppNightMode)
-    private fun applyNightConfigurationLegacy() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            val dark = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .getBoolean(KEY_FORCE_DARK, true)
-            try {
-                val config = Configuration(resources.configuration)
-                config.uiMode =
-                    (config.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
-                        (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
-                applyOverrideConfiguration(config)
-            } catch (e: Exception) { /* тихо: сработает reflection-путь из applyForceDark */ }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
-        applyNightConfigurationLegacy()
+        // Ночной режим задаётся через AppCompatDelegate до super.onCreate —
+        // это официальный механизм DayNight, WebView читает его напрямую.
+        // Смена режима через тумблер тоже идёт через него и пересоздаёт
+        // активити сама, в обе стороны
+        val dark = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_FORCE_DARK, true)
+        applyNightMode(dark)
         super.onCreate(savedInstanceState)
 
         // Перехватчик падений: лог выгружается в тот же файл через единый канал,
@@ -209,10 +196,6 @@ class MainActivity : Activity() {
         log("app", "onCreate: запуск")
         logWebViewVersion()
 
-        // Системный ночной режим приложения: именно по нему WebView вычисляет
-        // prefers-color-scheme. Ставится один раз, дальше система хранит его сама
-        applyAppNightMode()
-
         // Разрешение на уведомления: без него на Android 13+ шторка молчит,
         // хотя служба-то работает
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -228,7 +211,11 @@ class MainActivity : Activity() {
         // Блокировка ориентации применяется сразу при старте
         applyOrientationLock()
 
-        // Шторка — в цвет экрана
+        // Полноэкранный режим и цвет шторок — кодом, так как тема теперь AppCompat
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN,
+            WindowManager.LayoutParams.FLAG_FULLSCREEN
+        )
         window.statusBarColor = BG_DARK
         window.navigationBarColor = BG_DARK
 
@@ -285,8 +272,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        // Алгоритмическое затемнение выключенных тем сайтов — поверх собственного
-        // тёмного оформления применяется только при включённой теме
+        // Алгоритмическое затемнение: работает только в связке с ночным режимом
         applyForceDark()
 
         // Восстановление сессии: если система пересоздала активити — возвращаем
@@ -300,37 +286,13 @@ class MainActivity : Activity() {
         }
     }
 
-    // Системный ночной режим для приложения (Android 12+): это тот же
-    // переключатель, что в системных настройках «Тёмная тема для этого
-    // приложения», и именно по нему WebView вычисляет prefers-color-scheme.
-    // При смене режима система сама пересоздаёт активити; если режим уже
-    // верный, а конфигурация экрана расходится — пересоздаём вручную
-    private fun applyAppNightMode() {
-        val dark = prefs.getBoolean(KEY_FORCE_DARK, true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                val umm = getSystemService(UI_MODE_SERVICE) as UiModeManager
-                val wanted =
-                    if (dark) UiModeManager.MODE_NIGHT_YES else UiModeManager.MODE_NIGHT_NO
-                if (umm.nightMode != wanted) {
-                    umm.setApplicationNightMode(wanted)
-                    log("app", "ночной режим приложения: ${if (dark) "вкл" else "выкл"} — система пересоздаст экран")
-                } else {
-                    val cfgNight =
-                        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                            Configuration.UI_MODE_NIGHT_YES
-                    if (cfgNight != dark) {
-                        log("app", "режим уже ${if (dark) "вкл" else "выкл"}, конфиг расходится — пересоздаём экран")
-                        recreatingForTheme = true
-                        recreate()
-                    } else {
-                        log("app", "ночной режим приложения: ${if (dark) "вкл" else "выкл"} (без изменений)")
-                    }
-                }
-            } catch (e: Exception) {
-                log("app", "системный ночной режим недоступен: $e")
-            }
-        }
+    // Официальный ночной режим DayNight: то, что читает WebView для
+    // prefers-color-scheme. Режим «выкл» здесь означает честный светлый
+    private fun applyNightMode(dark: Boolean) {
+        AppCompatDelegate.setDefaultNightMode(
+            if (dark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        )
+        log("app", "ночной режим (AppCompat): ${if (dark) "вкл" else "выкл"}")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -423,9 +385,9 @@ class MainActivity : Activity() {
     }
 
     // --- Тёмная тема ---
-    // Системный ночной режим приложения (UiModeManager) управляет тем, что видит
-    // сайт. Алгоритмическое затемнение включается только при тёмной теме —
-    // для затемнения страниц без собственной тёмной темы
+    // Ночной режим управляется AppCompatDelegate (см. applyNightMode и тумблер).
+    // Алгоритмическое затемнение здесь — вспомогательный слой для элементов,
+    // у которых нет собственной тёмной темы; в светлом режиме оно выключено
     private fun applyForceDark() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             webView.settings.isAlgorithmicDarkeningAllowed = forceDarkOn
@@ -694,14 +656,12 @@ return out.join(' | ');
 
         wv.evaluateJavascript(script) { r ->
             val dark = try {
-                // Вытаскиваем поле dark из ответа для читаемой строки в логе
                 val m = Regex("\"dark\":(true|false)").find(r ?: "")
                 m?.groupValues?.get(1)
             } catch (e: Exception) { null }
             if (dark != null) {
                 log("probe", "$reason: страница видит тему — ${if (dark == "true") "тёмную" else "светлую"}")
             }
-            log("probe", "$reason: $r")
         }
     }
 
@@ -893,10 +853,9 @@ return out.join(' | ');
             forceDarkOn = !forceDarkOn
             prefs.edit().putBoolean(KEY_FORCE_DARK, forceDarkOn).apply()
             announce(if (forceDarkOn) "Тёмная тема: вкл" else "Тёмная тема: выкл")
-            // Смена системного ночного режима пересоздаёт экран сама;
-            // флаг гасит лишний запуск фоновой службы в умирающей копии
+            // AppCompatDelegate сам пересоздаёт активити и обновляет конфигурацию
             recreatingForTheme = true
-            applyAppNightMode()
+            applyNightMode(forceDarkOn)
         }
 
         val orientCell = makeBarToggle("🔒")

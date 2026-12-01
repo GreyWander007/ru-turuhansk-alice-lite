@@ -167,9 +167,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Ночной режим задаётся через AppCompatDelegate до super.onCreate —
-        // это официальный механизм DayNight, WebView читает его напрямую.
-        // Смена режима через тумблер тоже идёт через него и пересоздаёт
-        // активити сама, в обе стороны
+        // официальный механизм DayNight; смена режима через тумблер тоже идёт
+        // через него и пересоздаёт активити сама, в обе стороны
         val dark = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean(KEY_FORCE_DARK, true)
         applyNightMode(dark)
@@ -229,7 +228,9 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             ).apply { bottomMargin = barH } // приподняли чат над нижним баром
-            setBackgroundColor(BG_DARK)
+            // Фон WebView должен совпадать с темой: иначе на светлой теме при
+            // подгрузке мелькает тёмный прямоугольник
+            setBackgroundColor(if (forceDarkOn) BG_DARK else Color.WHITE)
             setupWebView(this)
         }
         root.addView(webView)
@@ -385,7 +386,110 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Тёмная тема ---
+    // --- Тема страницы ---
+    // Сайт Алисы хранит собственный выбор темы (он запомнил тёмную в эпоху,
+    // когда WebView всегда докладывал «ночь») и игнорирует системный режим.
+    // Поэтому в светлом режиме тема сайта переключается принудительно:
+    // ключи localStorage, классы корня, color-scheme — и одна перезагрузка,
+    // чтобы сайт поднялся уже светлым. В тёмном — флаги снимаются
+
+    // Раннее применение: выполняется при старте навигации, до инициализации
+    // JS сайта — у localStorage успевает поменяться значение до чтения сайтом
+    private fun applySiteThemeEarly(view: WebView?) {
+        val v = view ?: return
+        val script = if (forceDarkOn) {
+            """
+(function(){
+  try { for (var i=0;i<localStorage.length;i++){
+    var k = localStorage.key(i);
+    if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'dark') localStorage.setItem(k,'dark');
+  } } catch(e){}
+  sessionStorage.removeItem('lite_light_done');
+})();
+""".trimIndent()
+        } else {
+            """
+(function(){
+  var changed = false;
+  try {
+    for (var i=0;i<localStorage.length;i++){
+      var k = localStorage.key(i);
+      if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'light'){
+        localStorage.setItem(k,'light'); changed = true;
+      }
+    }
+  } catch(e){}
+  return JSON.stringify({changed:changed, keys:(function(){
+    var out=[]; try { for (var j=0;j<localStorage.length && j<40;j++){
+      var kk=localStorage.key(j); var vv=(localStorage.getItem(kk)||'').substring(0,40);
+      if (/theme|dark|light|color|scheme/i.test(kk) || /dark|light/i.test(vv)) out.push(kk+'='+vv);
+    } } catch(e){}
+    return out;
+  })(), cls: document.documentElement.className.substring(0,120)});
+})();
+""".trimIndent()
+        }
+        v.evaluateJavascript(script) { r ->
+            val s = (r ?: "").trim()
+            if (s.isNotEmpty() && s != "null") {
+                val short = if (s.length > 500) s.substring(0, 500) + "…" else s
+                log("theme", "localStorage на старте: $short")
+            }
+        }
+    }
+
+    // Финальное применение: сносим тёмные классы с корня и body, ставим
+    // color-scheme: light; если что-то изменили — одна перезагрузка, чтобы
+    // сайт пересобрал рендер уже в светлой теме. Флаг в sessionStorage
+    // защищает от цикла перезагрузок
+    private fun applySiteThemeFinal(view: WebView?) {
+        val v = view ?: return
+        val script = """
+(function(){
+  var root = document.documentElement;
+  if (!forceDarkOnFlag) return 'dark-mode';
+  var changed = false;
+  try {
+    for (var i=0;i<localStorage.length;i++){
+      var k = localStorage.key(i);
+      if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'light'){
+        localStorage.setItem(k,'light'); changed = true;
+      }
+    }
+  } catch(e){}
+  root.setAttribute('data-theme','light');
+  var dm = /\S*dark\S*/gi;
+  var before = root.className;
+  root.className = root.className.replace(dm,'').replace(/\s+/g,' ').trim();
+  if (root.className !== before) changed = true;
+  try {
+    if (document.body){
+      var bb = document.body.className;
+      document.body.className = document.body.className.replace(dm,'').replace(/\s+/g,' ').trim();
+      if (document.body.className !== bb) changed = true;
+    }
+  } catch(e){}
+  if (!document.getElementById('lite-color-scheme')){
+    var st = document.createElement('style');
+    st.id = 'lite-color-scheme';
+    st.textContent = 'html{color-scheme:light !important}';
+    root.appendChild(st);
+  }
+  if (changed && !sessionStorage.getItem('lite_light_done')){
+    sessionStorage.setItem('lite_light_done','1');
+    location.reload();
+    return 'reloading';
+  }
+  return 'done';
+})();
+""".trimIndent().replace("forceDarkOnFlag", if (forceDarkOn) "true" else "false")
+
+        v.evaluateJavascript(script) { r ->
+            log("theme", "применение темы: ${(r ?: "нет ответа").trim()}")
+        }
+    }
+
+    // --- Тёмная тема: системный слой ---
     // Ночной режим управляется AppCompatDelegate (см. applyNightMode и тумблер).
     // Алгоритмическое затемнение здесь — вспомогательный слой для элементов,
     // у которых нет собственной тёмной темы; в светлом режиме оно выключено
@@ -644,25 +748,27 @@ return out.join(' | ');
     private fun jsProbe(wv: WebView, reason: String) {
         val script = """
 (function(){
-  var page=document.querySelector('div[id^="AlicePage"]');
-  return JSON.stringify({
-    pageFound: !!page,
-    pageChildren: page?page.childElementCount:0,
-    readyState: document.readyState,
-    bodyLen: document.body?document.body.innerHTML.length:0,
-    dark: window.matchMedia('(prefers-color-scheme: dark)').matches
-  });
+  var info = { pageFound: !!document.querySelector('div[id^="AlicePage"]'),
+               readyState: document.readyState,
+               bodyLen: document.body?document.body.innerHTML.length:0,
+               dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
+               cls: document.documentElement.className.substring(0,120),
+               keys: [] };
+  try {
+    for (var i=0;i<localStorage.length && i<40;i++){
+      var k = localStorage.key(i);
+      var v = (localStorage.getItem(k)||'').substring(0,40);
+      if (/theme|dark|light|color|scheme/i.test(k) || /dark|light/i.test(v)) info.keys.push(k+'='+v);
+    }
+  } catch(e){ info.keys.push('err'); }
+  return JSON.stringify(info);
 })();
 """.trimIndent()
 
         wv.evaluateJavascript(script) { r ->
-            val dark = try {
-                val m = Regex("\"dark\":(true|false)").find(r ?: "")
-                m?.groupValues?.get(1)
-            } catch (e: Exception) { null }
-            if (dark != null) {
-                log("probe", "$reason: страница видит тему — ${if (dark == "true") "тёмную" else "светлую"}")
-            }
+            val s = (r ?: "пусто").trim()
+            val short = if (s.length > 600) s.substring(0, 600) + "…" else s
+            log("probe", "$reason: $short")
         }
     }
 
@@ -1226,6 +1332,9 @@ return out.join(' | ');
             errorSincePageStart = false
             showLoading(true)
             showError(false)
+            // Раннее переключение темы сайта: правим localStorage до инициализации
+            // JS самого сайта
+            applySiteThemeEarly(view)
         }
 
         // Первый видимый кадр — прячем оверлей сразу, не дожидаясь 100%
@@ -1246,6 +1355,7 @@ return out.join(' | ');
             revealPage()
             view?.let {
                 dumpDom(it)
+                applySiteThemeFinal(it)
                 jsProbe(it, "по завершении")
                 it.postDelayed({ if (!isFinishing) jsProbe(it, "через 10с") }, 10000)
             }

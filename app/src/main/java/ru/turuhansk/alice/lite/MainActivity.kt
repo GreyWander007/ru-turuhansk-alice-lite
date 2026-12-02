@@ -14,6 +14,8 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -63,6 +65,15 @@ class MainActivity : AppCompatActivity() {
         private val BTN_BG = Color.parseColor("#2E2E3A")
         private val ACCENT = Color.parseColor("#7B61FF")
 
+        // Светлая палитра: экраны загрузки и ошибок не должны выглядеть тёмными
+        // в светлом режиме — иначе перезагрузка выглядит как «смена темы»
+        private val BG_LIGHT = Color.parseColor("#F4F4F8")
+        private val CARD_BG_LIGHT = Color.parseColor("#FFFFFF")
+        private val BAR_BG_LIGHT = Color.parseColor("#FBFBFE")
+        private val TEXT_MAIN_LIGHT = Color.parseColor("#1C1C24")
+        private val TEXT_MUTED_LIGHT = Color.parseColor("#6E6E7A")
+        private val BTN_BG_LIGHT = Color.parseColor("#E7E7EF")
+
         // Зелёная подсветка включённых переключателей
         private val GREEN_BRIGHT = Color.parseColor("#FF4CAF50")
         private val DOT_OFF = Color.parseColor("#4A4A55")
@@ -71,7 +82,6 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_FORCE_DARK = "force_dark"
         private const val KEY_LOGGING = "logging_enabled"
         private const val KEY_LOCK_ORIENTATION = "lock_orientation"
-        // Новый ключ: фон выключен по умолчанию, старое значение не наследуется
         private const val KEY_BACKGROUND = "background_enabled_v2"
         private const val KEY_LAST_URL = "last_url"
         private const val KEY_LOG_DIR = "log_dir_uri"
@@ -119,7 +129,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dirBubble: LinearLayout
     private lateinit var dirBubbleSubtitle: TextView
 
-    private var forceDarkOn = true
+    private var forceDarkOn = false
     private var loggingEnabled = true
     private var lockOrientationOn = false
     private var backgroundEnabled = false
@@ -131,6 +141,30 @@ class MainActivity : AppCompatActivity() {
 
     // Пересоздание активити ради темы: гасит лишний запуск фоновой службы
     private var recreatingForTheme = false
+
+    // Контроль повторных сохранений лога: если содержимое не менялось — не пишем
+    private var lastSavedLogLength = -1
+
+    // Восстановление после сетевого сбоя: страница зависла в недогруженном
+    // состоянии — серия замеров «loading» запускает одно принудительное обновление
+    private var loadingStreak = 0
+    private var stuckRecoveryDone = false
+
+    // Ждём возврата сети, чтобы перезагрузить страницу
+    private var waitingForNetwork = false
+    private var networkCallbackRegistered = false
+    private lateinit var connectivityManager: ConnectivityManager
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            runOnUiThread {
+                if (!waitingForNetwork) return@runOnUiThread
+                waitingForNetwork = false
+                log("net", "сеть вернулась — перезагружаем страницу")
+                if (this@MainActivity::webView.isInitialized) reloadPage()
+            }
+        }
+    }
 
     // Для выбора файлов
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -152,11 +186,11 @@ class MainActivity : AppCompatActivity() {
         "DNS отказался отвечать. Он тоже удивлён.",
         "Не удалось сохранить лог ошибки об ошибке.",
         "Интернет не подключён. Просто поверьте.",
-        "Это работает?",
+        "Это работает? 1",
         "Загрузка видео завершена. Скачалось: ничего.",
         "Часовой пояс не найден. Зима близко.",
         "Данных нет. Всё хорошо.",
-        "Памяти достаточно?",
+        "Памяти достаточно? 1",
         "Котэ настучал на сервер лапой. Сервер не ответил.",
         "Сервер ушёл на обед. Возвращается, когда захочет.",
         "Мы посчитали. Не сошлось. Считать умеем, но не хотим.",
@@ -165,12 +199,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun barHeightPx(): Int = dp(56).toInt()
 
+    // Тема-зависимые цвета: интерфейс приложения следует тумблеру
+    private fun bgColor() = if (forceDarkOn) BG_DARK else BG_LIGHT
+    private fun cardColor() = if (forceDarkOn) CARD_BG else CARD_BG_LIGHT
+    private fun barColor() = if (forceDarkOn) BAR_BG else BAR_BG_LIGHT
+    private fun textMainColor() = if (forceDarkOn) TEXT_MAIN else TEXT_MAIN_LIGHT
+    private fun textMutedColor() = if (forceDarkOn) TEXT_MUTED else TEXT_MUTED_LIGHT
+    private fun btnBgColor() = if (forceDarkOn) BTN_BG else BTN_BG_LIGHT
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Ночной режим задаётся через AppCompatDelegate до super.onCreate —
         // официальный механизм DayNight; смена режима через тумблер тоже идёт
-        // через него и пересоздаёт активити сама, в обе стороны
+        // через него и пересоздаёт активити сама, в обе стороны.
+        // Дефолт — светлый: после переустановки приложение стартует светлым
         val dark = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(KEY_FORCE_DARK, true)
+            .getBoolean(KEY_FORCE_DARK, false)
         applyNightMode(dark)
         super.onCreate(savedInstanceState)
 
@@ -186,15 +229,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        forceDarkOn = prefs.getBoolean(KEY_FORCE_DARK, true)
+        forceDarkOn = prefs.getBoolean(KEY_FORCE_DARK, false)
         loggingEnabled = prefs.getBoolean(KEY_LOGGING, true)
         lockOrientationOn = prefs.getBoolean(KEY_LOCK_ORIENTATION, false)
         backgroundEnabled = prefs.getBoolean(KEY_BACKGROUND, false)
         logDirUri = prefs.getString(KEY_LOG_DIR, null)?.let { Uri.parse(it) }
         logDirLabel = prefs.getString(KEY_LOG_DIR_LABEL, null) ?: "Загрузки"
 
-        log("app", "onCreate: запуск")
+        log("app", "onCreate: запуск, тема ${if (forceDarkOn) "тёмная" else "светлая"}")
         logWebViewVersion()
+
+        // Наблюдатель сети: как только связь вернётся после сбоя — перезагружаем
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+                connectivityManager.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            } catch (e: Exception) { /* тишина */ }
+        }
 
         // Разрешение на уведомления: без него на Android 13+ шторка молчит,
         // хотя служба-то работает
@@ -216,12 +268,12 @@ class MainActivity : AppCompatActivity() {
             WindowManager.LayoutParams.FLAG_FULLSCREEN,
             WindowManager.LayoutParams.FLAG_FULLSCREEN
         )
-        window.statusBarColor = BG_DARK
-        window.navigationBarColor = BG_DARK
+        window.statusBarColor = bgColor()
+        window.navigationBarColor = bgColor()
 
         val barH = barHeightPx()
 
-        val root = FrameLayout(this).apply { setBackgroundColor(BG_DARK) }
+        val root = FrameLayout(this).apply { setBackgroundColor(bgColor()) }
 
         webView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -285,6 +337,15 @@ class MainActivity : AppCompatActivity() {
             val lastUrl = prefs.getString(KEY_LAST_URL, null) ?: DEFAULT_URL
             log("app", "открываем сохранённую страницу: $lastUrl")
             webView.loadUrl(lastUrl)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (networkCallbackRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback)
+            } catch (e: Exception) { /* тишина */ }
         }
     }
 
@@ -387,67 +448,66 @@ class MainActivity : AppCompatActivity() {
     }
 
     // --- Тема страницы ---
-    // Сайт Алисы хранит собственный выбор темы (он запомнил тёмную в эпоху,
-    // когда WebView всегда докладывал «ночь») и игнорирует системный режим.
-    // Поэтому в светлом режиме тема сайта переключается принудительно:
-    // ключи localStorage, классы корня, color-scheme — и одна перезагрузка,
-    // чтобы сайт поднялся уже светлым. В тёмном — флаги снимаются
+    // Сайт Алисы хранит тему не в localStorage (в пробе список ключей пуст),
+    // поэтому работает так: системный режим (AppCompat) отвечает за
+    // prefers-color-scheme, а наши скрипты сносят тёмные маркеры с корня
+    // документа и правят ключи с «theme/dark» — до и после загрузки страницы
 
-    // Раннее применение: выполняется при старте навигации, до инициализации
-    // JS сайта — у localStorage успевает поменяться значение до чтения сайтом
+    // Раннее применение: при старте навигации, до инициализации JS сайта.
+    // Нулевые проверки обязательны — скрипт может попасть на пустую страницу,
+    // где documentElement ещё нет
     private fun applySiteThemeEarly(view: WebView?) {
         val v = view ?: return
         val script = if (forceDarkOn) {
             """
 (function(){
-  try { for (var i=0;i<localStorage.length;i++){
-    var k = localStorage.key(i);
-    if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'dark') localStorage.setItem(k,'dark');
-  } } catch(e){}
-  sessionStorage.removeItem('lite_light_done');
+  try {
+    if (document.documentElement){
+      document.documentElement.setAttribute('data-theme','dark');
+    }
+    for (var i=0;i<localStorage.length;i++){
+      var k = localStorage.key(i);
+      if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'dark') localStorage.setItem(k,'dark');
+    }
+  } catch(e){}
 })();
 """.trimIndent()
         } else {
             """
 (function(){
-  var changed = false;
   try {
+    if (document.documentElement){
+      var de = document.documentElement;
+      de.className = de.className.replace(/\S*dark\S*/gi,'').replace(/\s+/g,' ').trim();
+      de.setAttribute('data-theme','light');
+    }
     for (var i=0;i<localStorage.length;i++){
       var k = localStorage.key(i);
-      if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'light'){
-        localStorage.setItem(k,'light'); changed = true;
-      }
+      if (/theme|dark/i.test(k) && localStorage.getItem(k) !== 'light') localStorage.setItem(k,'light');
     }
+    sessionStorage.removeItem('lite_light_done');
   } catch(e){}
-  return JSON.stringify({changed:changed, keys:(function(){
-    var out=[]; try { for (var j=0;j<localStorage.length && j<40;j++){
-      var kk=localStorage.key(j); var vv=(localStorage.getItem(kk)||'').substring(0,40);
-      if (/theme|dark|light|color|scheme/i.test(kk) || /dark|light/i.test(vv)) out.push(kk+'='+vv);
-    } } catch(e){}
-    return out;
-  })(), cls: document.documentElement.className.substring(0,120)});
 })();
 """.trimIndent()
         }
-        v.evaluateJavascript(script) { r ->
-            val s = (r ?: "").trim()
-            if (s.isNotEmpty() && s != "null") {
-                val short = if (s.length > 500) s.substring(0, 500) + "…" else s
-                log("theme", "localStorage на старте: $short")
-            }
-        }
+        v.evaluateJavascript(script) { _ -> /* тихо: результат виден в финальной пробе */ }
     }
 
     // Финальное применение: сносим тёмные классы с корня и body, ставим
-    // color-scheme: light; если что-то изменили — одна перезагрузка, чтобы
-    // сайт пересобрал рендер уже в светлой теме. Флаг в sessionStorage
-    // защищает от цикла перезагрузок
+    // color-scheme: light; при изменениях — одна перезагрузка (защита от
+    // цикла — флаг в sessionStorage). В тёмном режиме скрипт выходит сразу:
+    // там сайтом управляет системный prefers-color-scheme
     private fun applySiteThemeFinal(view: WebView?) {
         val v = view ?: return
         val script = """
 (function(){
+  var wantDark = %FORCE%;
   var root = document.documentElement;
-  if (!forceDarkOnFlag) return 'dark-mode';
+  if (!root) return 'no-root';
+  if (wantDark) {
+    try { sessionStorage.removeItem('lite_light_done'); } catch(e){}
+    return 'dark-mode';
+  }
   var changed = false;
   try {
     for (var i=0;i<localStorage.length;i++){
@@ -473,7 +533,7 @@ class MainActivity : AppCompatActivity() {
     var st = document.createElement('style');
     st.id = 'lite-color-scheme';
     st.textContent = 'html{color-scheme:light !important}';
-    root.appendChild(st);
+    (document.head || root).appendChild(st);
   }
   if (changed && !sessionStorage.getItem('lite_light_done')){
     sessionStorage.setItem('lite_light_done','1');
@@ -482,7 +542,7 @@ class MainActivity : AppCompatActivity() {
   }
   return 'done';
 })();
-""".trimIndent().replace("forceDarkOnFlag", if (forceDarkOn) "true" else "false")
+""".trimIndent().replace("%FORCE%", if (forceDarkOn) "true" else "false")
 
         v.evaluateJavascript(script) { r ->
             log("theme", "применение темы: ${(r ?: "нет ответа").trim()}")
@@ -661,7 +721,6 @@ class MainActivity : AppCompatActivity() {
                     prefs.edit()
                         .putString(KEY_LOG_DIR, uri.toString())
                         .putString(KEY_LOG_DIR_LABEL, logDirLabel)
-                        // старый файл в предыдущей папке больше не актуален
                         .putString(KEY_LOG_FILE, null)
                         .apply()
                     dirBubbleSubtitle.text = "Сейчас: $logDirLabel"
@@ -743,8 +802,10 @@ return out.join(' | ');
         }
     }
 
-    // Проба живости: загрузился ли бандл React, смонтировалось ли приложение
-    // и какую тему видит сама страница — телеметрия напрямую с сайта
+    // Проба живости и ловушка недогрузки: если два замера подряд показывают
+    // readyState «loading» — страница застряла в частично загруженном виде
+    // (после сетевого сбоя её светлое оформление не доехало), делаем одно
+    // принудительное обновление
     private fun jsProbe(wv: WebView, reason: String) {
         val script = """
 (function(){
@@ -752,7 +813,7 @@ return out.join(' | ');
                readyState: document.readyState,
                bodyLen: document.body?document.body.innerHTML.length:0,
                dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
-               cls: document.documentElement.className.substring(0,120),
+               cls: (document.documentElement?document.documentElement.className:'').substring(0,120),
                keys: [] };
   try {
     for (var i=0;i<localStorage.length && i<40;i++){
@@ -766,7 +827,17 @@ return out.join(' | ');
 """.trimIndent()
 
         wv.evaluateJavascript(script) { r ->
-            val s = (r ?: "пусто").trim()
+            val s = (r ?: "").trim().trim('"')
+            if (s.contains("\"readyState\":\"loading\"")) {
+                loadingStreak++
+                if (loadingStreak >= 2 && !stuckRecoveryDone) {
+                    stuckRecoveryDone = true
+                    log("net", "страница зависла в недогруженном состоянии — принудительное обновление")
+                    reloadPage()
+                }
+            } else {
+                loadingStreak = 0
+            }
             val short = if (s.length > 600) s.substring(0, 600) + "…" else s
             log("probe", "$reason: $short")
         }
@@ -787,7 +858,7 @@ return out.join(' | ');
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(BG_DARK)
+            setBackgroundColor(bgColor())
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -798,7 +869,7 @@ return out.join(' | ');
             text = "Загрузка… 0%"
             textSize = 18f
             gravity = Gravity.CENTER
-            setTextColor(TEXT_MAIN)
+            setTextColor(textMainColor())
             setPadding(48, 0, 48, 24)
         }
 
@@ -806,7 +877,7 @@ return out.join(' | ');
             max = 100
             progress = 0
             progressTintList = ColorStateList.valueOf(ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(BTN_BG)
+            progressBackgroundTintList = ColorStateList.valueOf(btnBgColor())
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -815,8 +886,8 @@ return out.join(' | ');
 
         val reload = Button(this).apply {
             text = "Обновить"
-            setTextColor(TEXT_MAIN)
-            background = pillDrawable(BTN_BG, 28f)
+            setTextColor(textMainColor())
+            background = pillDrawable(btnBgColor(), 28f)
             setPadding(64, 28, 64, 28)
             setOnClickListener { reloadPage() }
         }
@@ -831,7 +902,7 @@ return out.join(' | ');
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(BG_DARK)
+            setBackgroundColor(bgColor())
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -842,7 +913,7 @@ return out.join(' | ');
             textSize = 20f
             gravity = Gravity.CENTER
             setPadding(48, 0, 48, 8)
-            setTextColor(TEXT_MAIN)
+            setTextColor(textMainColor())
             setTypeface(typeface, Typeface.BOLD)
         }
 
@@ -850,21 +921,21 @@ return out.join(' | ');
             textSize = 13f
             gravity = Gravity.CENTER
             setPadding(48, 0, 48, 24)
-            setTextColor(TEXT_MUTED)
+            setTextColor(textMutedColor())
         }
 
         val btn = Button(this).apply {
             text = "Повторить"
-            setTextColor(TEXT_MAIN)
-            background = pillDrawable(BTN_BG, 28f)
+            setTextColor(textMainColor())
+            background = pillDrawable(btnBgColor(), 28f)
             setPadding(64, 28, 64, 28)
             setOnClickListener { reloadPage() }
         }
 
         val browserBtn = Button(this).apply {
             text = "Открыть в браузере"
-            setTextColor(TEXT_MUTED)
-            background = pillDrawable(BTN_BG, 28f)
+            setTextColor(textMutedColor())
+            background = pillDrawable(btnBgColor(), 28f)
             setPadding(48, 24, 48, 24)
             setOnClickListener {
                 try {
@@ -938,7 +1009,7 @@ return out.join(' | ');
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(BAR_BG)
+            setBackgroundColor(barColor())
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 barHeightPx(),
@@ -1054,7 +1125,7 @@ return out.join(' | ');
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(CARD_BG)
+                setColor(cardColor())
                 cornerRadius = dp(18)
             }
             setPadding(dp(18).toInt(), dp(14).toInt(), dp(18).toInt(), dp(14).toInt())
@@ -1071,7 +1142,7 @@ return out.join(' | ');
         val title = TextView(this).apply {
             text = "Место сохранения лога"
             textSize = 15f
-            setTextColor(TEXT_MAIN)
+            setTextColor(textMainColor())
             setTypeface(typeface, Typeface.BOLD)
         }
         bubble.addView(title)
@@ -1079,7 +1150,7 @@ return out.join(' | ');
         dirBubbleSubtitle = TextView(this).apply {
             text = "Сейчас: $logDirLabel"
             textSize = 12f
-            setTextColor(TEXT_MUTED)
+            setTextColor(textMutedColor())
             setPadding(0, dp(4).toInt(), 0, 0)
         }
         bubble.addView(dirBubbleSubtitle)
@@ -1096,9 +1167,9 @@ return out.join(' | ');
         val pick = TextView(this).apply {
             text = "Выбрать"
             textSize = 13f
-            setTextColor(TEXT_MAIN)
+            setTextColor(textMainColor())
             setPadding(30, 14, 30, 14)
-            background = pillDrawable(BTN_BG, 22f)
+            background = pillDrawable(btnBgColor(), 22f)
             setOnClickListener { openLogDirPicker() }
         }
         actions.addView(pick)
@@ -1106,7 +1177,7 @@ return out.join(' | ');
         val close = TextView(this).apply {
             text = "✕"
             textSize = 15f
-            setTextColor(TEXT_MUTED)
+            setTextColor(textMutedColor())
             setPadding(dp(16).toInt(), 14, dp(16).toInt(), 14)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1149,6 +1220,7 @@ return out.join(' | ');
 
     private fun reloadPage() {
         showError(false)
+        waitingForNetwork = false
         loadingProgress.progress = 0
         statusText.text = "Загрузка… 0%"
         showLoading(true)
@@ -1171,6 +1243,8 @@ return out.join(' | ');
             realErrorText.text =
                 if (message.isEmpty()) "(реально было: ошибка загрузки)" else "(реально было: $message)"
             log("funny", "на экране: ${funnyText.text}")
+            // Ждём возврата сети — наблюдатель сам перезагрузит страницу
+            waitingForNetwork = true
         }
         errorView.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
     }
@@ -1232,19 +1306,25 @@ return out.join(' | ');
     private fun log(tag: String, message: String) {
         val line = "${timeFmt.format(Date())} [$tag] $message"
         // Склейка одинаковых соседних строк: SPA-страница стреляет одними и теми
-        // же событиями по несколько раз подряд, лог не должен в них тонуть
-        if (logLines.isNotEmpty() && logLines.last() == line) return
+        // же событиями по несколько раз подряд. Строки [app] не склеиваем —
+        // это ключевые события (onCreate, переключения), их потеря путает разбор
+        if (logLines.isNotEmpty() && logLines.last() == line && tag != "app") return
         logLines.add(line)
         if (logLines.size > 500) logLines.removeAt(0)
     }
 
     // Запись лога: в выбранную SAF-папку, при недоступности — откат в «Загрузки».
-    // Файл один и тот же (alice_log.txt), он перезаписывается, а не плодит копии
+    // Файл один и тот же (alice_log.txt), он перезаписывается, а не плодит копии.
+    // Если содержимое не менялось с прошлого сохранения — не пишем вовсе
     private fun saveLogToDownloads() {
         try {
             val content = logLines.joinToString("\n")
             if (content.isEmpty()) return
-            if (logDirUri != null && writeLogToSaf(content)) return
+            if (content.length == lastSavedLogLength) return
+            if (logDirUri != null && writeLogToSaf(content)) {
+                lastSavedLogLength = content.length
+                return
+            }
             // Откат: стандартная папка «Загрузки»
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val existingId = contentResolver.query(
@@ -1265,41 +1345,75 @@ return out.join(' | ');
                     contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
                 }
                 contentResolver.openOutputStream(uri, "wt")?.use { it.write(content.toByteArray()) }
+                lastSavedLogLength = content.length
             } else {
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 dir.mkdirs()
                 File(dir, "alice_log.txt").writeText(content)
+                lastSavedLogLength = content.length
             }
         } catch (e: Exception) { /* тишина */ }
     }
 
-    // Запись в папку, выбранную через SAF. Документ создаётся один раз и
-    // запоминается — дальше открываем его на перезапись
+    // Поиск существующего файла лога в выбранной SAF-папке по имени.
+    // Нужен потому, что при создании документа с занятым именем SAF молча
+    // называет новый файл «alice_log (1).txt», «(2)» — отсюда россыпь копий
+    private fun findExistingLogDocUri(tree: Uri): Uri? {
+        return try {
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                tree, DocumentsContract.getTreeDocumentId(tree)
+            )
+            contentResolver.query(
+                children,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                ),
+                null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    if (c.getString(1) == "alice_log.txt") {
+                        return@use DocumentsContract.buildDocumentUriUsingTree(
+                            tree, c.getString(0)
+                        )
+                    }
+                }
+                null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Запись в папку, выбранную через SAF. Порядок попыток: запомненный файл,
+    // найденный по имени, и только потом создание нового
     private fun writeLogToSaf(content: String): Boolean {
         val tree = logDirUri ?: return false
         return try {
-            val fileUriStr = prefs.getString(KEY_LOG_FILE, null)
-            var opened = false
-            if (fileUriStr != null) {
+            val candidates = mutableListOf<Uri>()
+            prefs.getString(KEY_LOG_FILE, null)?.let { candidates.add(Uri.parse(it)) }
+            findExistingLogDocUri(tree)?.let { candidates.add(it) }
+
+            for (uri in candidates) {
                 try {
-                    contentResolver.openOutputStream(Uri.parse(fileUriStr), "wt")?.use {
+                    contentResolver.openOutputStream(uri, "wt")?.use {
                         it.write(content.toByteArray())
-                        opened = true
+                        prefs.edit().putString(KEY_LOG_FILE, uri.toString()).apply()
+                        return true
                     }
                 } catch (e: Exception) {
-                    // файл недоступен — создадим заново
+                    // этот документ не открывается — пробуем следующий
                 }
             }
-            if (!opened) {
-                val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
-                    tree, DocumentsContract.getTreeDocumentId(tree)
-                )
-                val newUri = DocumentsContract.createDocument(
-                    contentResolver, parentDoc, "text/plain", "alice_log.txt"
-                ) ?: return false
-                prefs.edit().putString(KEY_LOG_FILE, newUri.toString()).apply()
-                contentResolver.openOutputStream(newUri, "wt")?.use { it.write(content.toByteArray()) }
-            }
+
+            val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
+                tree, DocumentsContract.getTreeDocumentId(tree)
+            )
+            val newUri = DocumentsContract.createDocument(
+                contentResolver, parentDoc, "text/plain", "alice_log.txt"
+            ) ?: return false
+            contentResolver.openOutputStream(newUri, "wt")?.use { it.write(content.toByteArray()) }
+            prefs.edit().putString(KEY_LOG_FILE, newUri.toString()).apply()
             true
         } catch (e: Exception) {
             false
@@ -1330,9 +1444,11 @@ return out.join(' | ');
             statusText.text = "Загрузка… 0%"
             lastLoggedProgress = -20 // чтобы прогресс новых загрузок снова писался в лог
             errorSincePageStart = false
+            loadingStreak = 0
+            stuckRecoveryDone = false
             showLoading(true)
             showError(false)
-            // Раннее переключение темы сайта: правим localStorage до инициализации
+            // Раннее переключение темы сайта: правим хранилище до инициализации
             // JS самого сайта
             applySiteThemeEarly(view)
         }
@@ -1352,12 +1468,19 @@ return out.join(' | ');
             topProgress.visibility = android.view.View.GONE
             // Загрузка прошла чисто — копим лимит повторов заново
             if (!errorSincePageStart) httpRetries = 0
-            revealPage()
             view?.let {
                 dumpDom(it)
                 applySiteThemeFinal(it)
                 jsProbe(it, "по завершении")
                 it.postDelayed({ if (!isFinishing) jsProbe(it, "через 10с") }, 10000)
+                it.postDelayed({ if (!isFinishing) jsProbe(it, "через 20с") }, 20000)
+                // Сайт отдал свою страницу недоступности — показываем наш экран
+                // и ждём восстановления сети: наблюдатель перезагрузит сам
+                if (it.title?.contains("offline", ignoreCase = true) == true) {
+                    log("net", "сайт сообщил о недоступности — ждём восстановления сети")
+                    showLoading(false)
+                    showError(true, "нет связи с сайтом (Alice Offline)")
+                }
             }
         }
 
